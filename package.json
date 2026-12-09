@@ -1,0 +1,1 @@
+{"dependencies":{"express":"^4.19.2"},"description":"Interactive sky map: stars, constellations and planets for your place and time, plus live telescopes and new discoveries.","main":"server.js","name":"sky-map-app","scripts":{"start":"node server.js"},"version":"1.0.0"}
