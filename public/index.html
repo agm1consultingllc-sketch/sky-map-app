@@ -26,7 +26,17 @@ input,select{flex:1;padding:10px;border-radius:8px;border:1px solid var(--line);
 #searchList{list-style:none;margin-top:6px;max-height:180px;overflow:auto}
 #searchList li{padding:9px 10px;border-bottom:1px solid var(--line);cursor:pointer}
 #searchList li b{color:var(--gold2)}
-#skyCanvas{width:100%;aspect-ratio:1/1;display:block;border-radius:12px;border:1px solid var(--gold);background:#020a05;touch-action:none;cursor:grab}
+#skyCanvas{width:100%;aspect-ratio:1/1;display:block;border-radius:12px;border:1px solid var(--gold);background:#020a05;touch-action:none;cursor:grab;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;overscroll-behavior:none}
+#skyWrap{position:relative}
+#panPad{position:absolute;left:10px;bottom:10px;display:grid;grid-template-columns:repeat(3,46px);grid-template-rows:repeat(2,46px);gap:6px;z-index:2}
+#panPad .panbtn{padding:0;font-size:18px;line-height:1;border-radius:10px;background:rgba(11,46,27,.88);border:1px solid var(--gold);color:var(--gold2);width:46px;height:46px;touch-action:none}
+#panPad .panbtn[data-pan="up"]{grid-column:2;grid-row:1}
+#panPad .panbtn[data-pan="left"]{grid-column:1;grid-row:2}
+#panPad .panbtn[data-pan="down"]{grid-column:2;grid-row:2}
+#panPad .panbtn[data-pan="right"]{grid-column:3;grid-row:2}
+#zoomCtl{position:absolute;right:10px;bottom:10px;display:flex;flex-direction:column;gap:6px;z-index:2}
+#zoomCtl button{width:46px;height:46px;padding:0;font-size:22px;line-height:1;border-radius:10px;background:rgba(11,46,27,.88);border:1px solid var(--gold);color:var(--gold2);touch-action:none}
+#panHint{font-size:13px;color:var(--muted);margin-top:6px}
 .controls{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}
 .controls label{font-size:12px;color:var(--muted);display:block;margin-bottom:3px}
 .controls input,.controls select{width:100%}
@@ -76,7 +86,21 @@ button.ghost{background:transparent;color:var(--ink);border-color:var(--line)}
     </div>
     <ul id="searchList"></ul>
     <div style="height:10px"></div>
-    <canvas id="skyCanvas" width="900" height="900"></canvas>
+    <!-- SKYMAP-PAN-FIX v2 -->
+    <div id="skyWrap">
+      <canvas id="skyCanvas" width="900" height="900"></canvas>
+      <div id="panPad">
+        <button class="panbtn" data-pan="up" aria-label="Look up">▲</button>
+        <button class="panbtn" data-pan="left" aria-label="Look left">◀</button>
+        <button class="panbtn" data-pan="down" aria-label="Look down">▼</button>
+        <button class="panbtn" data-pan="right" aria-label="Look right">▶</button>
+      </div>
+      <div id="zoomCtl">
+        <button id="zoomIn" aria-label="Zoom in">＋</button>
+        <button id="zoomOut" aria-label="Zoom out">－</button>
+      </div>
+    </div>
+    <div id="panHint">Drag the sky to move it · pinch to zoom · or use the arrow buttons on the map to move your view.</div>
     <div id="skyStatus">Loading the sky…</div>
     <div class="controls">
       <div><label>Date &amp; time</label><input id="dateTime" type="datetime-local"></div>
@@ -362,37 +386,134 @@ function draw() {
 }
 
 // ---------- Interaction: drag / pinch / tap ----------
-let drag = null, pinch = null, moved = 0;
+// PAN-FIX v2 (Dec 10, 2026 — Abel: "the sky is hard to move, it's weird").
+// What was wrong with the old handler:
+//  1. Drag gain was ~0.4x: the stereographic projection compresses angles,
+//     so a finger drag moved the stars only ~40% as far as the finger —
+//     the sky felt heavy/stuck. Now degPerPx() makes the star under the
+//     finger follow it 1:1.
+//  2. Pinch distance was measured from the first finger's START point,
+//     not its live position, so pinch-zoom jumped around. Now both live
+//     pointer positions are tracked in a Map.
+//  3. The first finger kept panning while the second finger pinched, so
+//     pan + zoom fought each other. Now two fingers = pinch (+ two-finger
+//     drag) only; single-finger drag resumes cleanly when one lifts.
+//  4. Every pointermove redrew all 2,866 stars + lines synchronously,
+//     which janked on phones. Redraws are now coalesced with rAF.
+//  5. Tap detection used an 8px threshold in 900px canvas units (~3 CSS
+//     px), so taps often became accidental pans. Now 10 CSS px.
+//  6. No pointercancel handling: an interrupted touch could leave a
+//     stuck drag. Now pointerup/cancel/lostpointercapture all clean up.
+const PAN_FIX_V2 = true;
+const pointers = new Map(); // pointerId -> {x, y} in canvas px (live)
+let pinchStart = null;      // {d, fov, midX, midY, cAlt, cAz}
+let dragStart = null;        // {x, y, cAlt, cAz}
+let movedCss = 0;            // max finger travel, CSS px
+let drawQueued = false;
+function requestDraw() {
+  if (drawQueued) return;
+  drawQueued = true;
+  requestAnimationFrame(() => { drawQueued = false; draw(); });
+}
+function cssScale() { const r = cv.getBoundingClientRect(); return cv.width / r.width; }
+// Degrees of sky per canvas pixel so the star under the finger tracks it
+// 1:1. Projection: screen px per radian ≈ W / (4·tan(fov/2)).
+function degPerPx() { return (4 * Math.tan((S.fov / 2) * D2R) / cv.width) * R2D; }
 function pos(e) { const r = cv.getBoundingClientRect(); return { x: (e.clientX - r.left) * cv.width / r.width, y: (e.clientY - r.top) * cv.height / r.height }; }
 cv.addEventListener("pointerdown", e => {
-  cv.setPointerCapture(e.pointerId);
-  if (drag === null) { drag = { id: e.pointerId, ...pos(e), cAlt: S.cAlt, cAz: S.cAz }; moved = 0; }
-  else if (!pinch) { pinch = { id: e.pointerId, d: Math.hypot(pos(e).x - drag.x, pos(e).y - drag.y), fov: S.fov }; }
+  e.preventDefault();
+  try { cv.setPointerCapture(e.pointerId); } catch (err) { /* already released */ }
+  const p = pos(e);
+  pointers.set(e.pointerId, p);
+  if (pointers.size === 1) {
+    dragStart = { x: p.x, y: p.y, cAlt: S.cAlt, cAz: S.cAz };
+    movedCss = 0;
+  } else if (pointers.size === 2 && !pinchStart) {
+    const pts = [...pointers.values()];
+    pinchStart = {
+      d: Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y),
+      fov: S.fov,
+      midX: (pts[0].x + pts[1].x) / 2, midY: (pts[0].y + pts[1].y) / 2,
+      cAlt: S.cAlt, cAz: S.cAz
+    };
+    dragStart = null; // two fingers: pinch / two-finger drag only
+  }
 });
 cv.addEventListener("pointermove", e => {
+  if (!pointers.has(e.pointerId)) return;
   const p = pos(e);
-  if (pinch && e.pointerId === pinch.id) {
-    const d = Math.hypot(p.x - drag.x, p.y - drag.y);
-    S.fov = Math.max(20, Math.min(150, pinch.fov * pinch.d / Math.max(20, d)));
-    draw(); return;
+  pointers.set(e.pointerId, p);
+  if (pinchStart && pointers.size >= 2) {
+    const pts = [...pointers.values()];
+    const d = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+    const midX = (pts[0].x + pts[1].x) / 2, midY = (pts[0].y + pts[1].y) / 2;
+    if (pinchStart.d > 20 && d > 20) S.fov = Math.max(20, Math.min(150, pinchStart.fov * pinchStart.d / d));
+    const g = degPerPx(); // two-finger drag moves the sky with the midpoint
+    S.cAz = norm360(pinchStart.cAz - (midX - pinchStart.midX) * g);
+    S.cAlt = Math.max(5, Math.min(90, pinchStart.cAlt + (midY - pinchStart.midY) * g));
+    requestDraw();
+    return;
   }
-  if (drag && e.pointerId === drag.id) {
-    const dx = p.x - drag.x, dy = p.y - drag.y;
-    moved = Math.max(moved, Math.hypot(dx, dy));
-    const degPerPx = S.fov / cv.width;
-    S.cAz = norm360(drag.cAz - dx * degPerPx);
-    S.cAlt = Math.max(5, Math.min(90, drag.cAlt + dy * degPerPx));
-    draw();
+  if (dragStart && pointers.size === 1) {
+    const dx = p.x - dragStart.x, dy = p.y - dragStart.y;
+    movedCss = Math.max(movedCss, Math.hypot(dx, dy) / cssScale());
+    const g = degPerPx();
+    S.cAz = norm360(dragStart.cAz - dx * g);
+    S.cAlt = Math.max(5, Math.min(90, dragStart.cAlt + dy * g));
+    requestDraw();
   }
 });
-cv.addEventListener("pointerup", e => {
-  if (pinch && e.pointerId === pinch.id) { pinch = null; return; }
-  if (drag && e.pointerId === drag.id) {
-    if (moved < 8) handleTap(pos(e));
-    drag = null;
+function endPointer(e) {
+  if (pointers.has(e.pointerId)) {
+    const wasTap = pointers.size === 1 && dragStart && movedCss < 10;
+    const tapPos = pointers.get(e.pointerId);
+    pointers.delete(e.pointerId);
+    if (wasTap) handleTap(tapPos);
   }
+  if (pointers.size < 2) pinchStart = null;
+  if (pointers.size === 0) { dragStart = null; }
+  else if (pointers.size === 1) {
+    // One finger left after a pinch: restart the drag from its live spot.
+    const p = [...pointers.values()][0];
+    dragStart = { x: p.x, y: p.y, cAlt: S.cAlt, cAz: S.cAz };
+    movedCss = 0;
+  }
+}
+cv.addEventListener("pointerup", endPointer);
+cv.addEventListener("pointercancel", endPointer);
+cv.addEventListener("lostpointercapture", endPointer);
+cv.addEventListener("contextmenu", e => e.preventDefault());
+cv.addEventListener("wheel", e => { e.preventDefault(); S.fov = Math.max(20, Math.min(150, S.fov * (e.deltaY > 0 ? 1.12 : 0.89))); requestDraw(); }, { passive: false });
+
+// ---------- On-screen pan & zoom buttons (alternative to dragging) ----------
+function panBy(dAz, dAlt) {
+  S.cAz = norm360(S.cAz + dAz);
+  S.cAlt = Math.max(5, Math.min(90, S.cAlt + dAlt));
+  requestDraw();
+}
+function zoomBy(factor) { S.fov = Math.max(20, Math.min(150, S.fov * factor)); requestDraw(); }
+function holdRepeat(btn, fn) { // tap = one step; hold = repeat after 350ms
+  let t1 = null, t2 = null;
+  const start = e => { e.preventDefault(); fn(); t1 = setTimeout(() => { t2 = setInterval(fn, 120); }, 350); };
+  const stop = () => { clearTimeout(t1); clearInterval(t2); t1 = t2 = null; };
+  btn.addEventListener("pointerdown", start);
+  btn.addEventListener("pointerup", stop);
+  btn.addEventListener("pointercancel", stop);
+  btn.addEventListener("pointerleave", stop);
+  btn.addEventListener("contextmenu", e => e.preventDefault());
+}
+document.querySelectorAll("#panPad .panbtn").forEach(b => {
+  const dir = b.dataset.pan;
+  holdRepeat(b, () => {
+    const step = Math.max(6, S.fov * 0.15); // degrees per step
+    if (dir === "up") panBy(0, step);
+    else if (dir === "down") panBy(0, -step);
+    else if (dir === "left") panBy(step, 0);
+    else if (dir === "right") panBy(-step, 0);
+  });
 });
-cv.addEventListener("wheel", e => { e.preventDefault(); S.fov = Math.max(20, Math.min(150, S.fov * (e.deltaY > 0 ? 1.12 : 0.89))); draw(); }, { passive: false });
+holdRepeat($("zoomIn"), () => zoomBy(0.87));
+holdRepeat($("zoomOut"), () => zoomBy(1.15));
 function handleTap(p) {
   const date = S.date;
   // planets first
