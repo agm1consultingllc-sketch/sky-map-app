@@ -87,6 +87,7 @@ button.ghost{background:transparent;color:var(--ink);border-color:var(--line)}
     <ul id="searchList"></ul>
     <div style="height:10px"></div>
     <!-- SKYMAP-PAN-FIX v2 -->
+    <!-- SKYMAP-ZOOM-FIX v3 -->
     <div id="skyWrap">
       <canvas id="skyCanvas" width="900" height="900"></canvas>
       <div id="panPad">
@@ -100,7 +101,7 @@ button.ghost{background:transparent;color:var(--ink);border-color:var(--line)}
         <button id="zoomOut" aria-label="Zoom out">－</button>
       </div>
     </div>
-    <div id="panHint">Drag the sky to move it · pinch to zoom · or use the arrow buttons on the map to move your view.</div>
+    <div id="panHint">Drag the sky to move it · pinch to zoom — it zooms to the spot between your fingers · double-tap a spot to centre and zoom in there · or use the arrow buttons on the map to move your view.</div>
     <div id="skyStatus">Loading the sky…</div>
     <div class="controls">
       <div><label>Date &amp; time</label><input id="dateTime" type="datetime-local"></div>
@@ -386,6 +387,19 @@ function draw() {
 }
 
 // ---------- Interaction: drag / pinch / tap ----------
+// ZOOM-FIX v3 (Dec 10, 2026 — Abel: "it zooms right in the middle only,
+// like it won't zoom to a specific area").
+// What was wrong: zoom only ever changed S.fov. The view centre (cAlt/cAz)
+// never moved, so every zoom pivoted on the screen centre — the star under
+// Abel's fingers slid away as he pinched. The pinch handler only dragged
+// the centre with the midpoint; it never compensated for the fov change.
+// Fix: zoomAtPoint() below. It takes the sky point under the pinch
+// midpoint (via unproject(), the exact inverse of project()), changes the
+// fov, then moves the centre so that same sky point lands back under the
+// same screen spot. Pinch and mouse-wheel both use it; double-tap centres
+// on a spot and zooms in there. The + / − buttons still zoom to the
+// screen centre (there is no spot for them to anchor on) — by design.
+const ZOOM_FIX_V3 = true;
 // PAN-FIX v2 (Dec 10, 2026 — Abel: "the sky is hard to move, it's weird").
 // What was wrong with the old handler:
 //  1. Drag gain was ~0.4x: the stereographic projection compresses angles,
@@ -409,6 +423,7 @@ const pointers = new Map(); // pointerId -> {x, y} in canvas px (live)
 let pinchStart = null;      // {d, fov, midX, midY, cAlt, cAz}
 let dragStart = null;        // {x, y, cAlt, cAz}
 let movedCss = 0;            // max finger travel, CSS px
+let lastTap = null;          // {t, x, y} in CSS px, for double-tap detection
 let drawQueued = false;
 function requestDraw() {
   if (drawQueued) return;
@@ -420,6 +435,92 @@ function cssScale() { const r = cv.getBoundingClientRect(); return cv.width / r.
 // 1:1. Projection: screen px per radian ≈ W / (4·tan(fov/2)).
 function degPerPx() { return (4 * Math.tan((S.fov / 2) * D2R) / cv.width) * R2D; }
 function pos(e) { const r = cv.getBoundingClientRect(); return { x: (e.clientX - r.left) * cv.width / r.width, y: (e.clientY - r.top) * cv.height / r.height }; }
+// Inverse of project(): the sky alt/az of a canvas point under the
+// current centre and fov (inverse stereographic projection).
+function unproject(px, py) {
+  const scale = (cv.width / 2) / Math.tan((S.fov / 2) * D2R);
+  const X = (px - cv.width / 2) / (scale * 0.5);
+  const Y = -(py - cv.height / 2) / (scale * 0.5);
+  const rho = Math.hypot(X, Y);
+  if (rho < 1e-9) return { alt: S.cAlt, az: S.cAz };
+  const c = 2 * Math.atan(rho / 2);
+  const cA = S.cAlt * D2R;
+  const alt = Math.asin(Math.max(-1, Math.min(1, Math.cos(c) * Math.sin(cA) + (Y * Math.sin(c) * Math.cos(cA)) / rho))) * R2D;
+  const az = norm360(S.cAz + Math.atan2(X * Math.sin(c), rho * Math.cos(cA) * Math.cos(c) - Y * Math.sin(cA) * Math.sin(c)) * R2D);
+  return { alt, az };
+}
+// Zoom so the sky point under canvas point (px,py) stays under that same
+// point after the zoom — the zoom anchors on the spot, not the centre.
+// The centre is solved for with Newton iteration on project() itself:
+// each step re-projects the anchor, measures the remaining screen error,
+// and corrects the centre using the local Jacobian (finite differences).
+// A scalar gain is NOT enough here — the stereographic projection is
+// strongly nonlinear at wide fov / far off-centre, and a fixed gain
+// overshoots and diverges there (that was the v3 first draft's bug).
+function zoomAtPoint(px, py, newFov) {
+  const anchor = unproject(px, py);
+  S.fov = Math.max(20, Math.min(150, newFov));
+  if (!anchor) return;
+  // The target pixel may be unreachable at the new fov: the projected sky
+  // disc only reaches ~89 deg from the centre, so a far-off-centre pixel
+  // at a wide fov has NO centre that puts the anchor there (it would need
+  // to sit >90 deg from the centre). Clamp the solve target to the
+  // feasible disc (angular distance <= 85 deg) so the anchor lands as
+  // close as possible, in the right direction, instead of the solver
+  // fighting the altitude clamp and oscillating.
+  const scale = (cv.width / 2) / Math.tan((S.fov / 2) * D2R);
+  let tx = px, ty = py;
+  {
+    const X = (px - cv.width / 2) / (scale * 0.5);
+    const Y = -(py - cv.height / 2) / (scale * 0.5);
+    const rho = Math.hypot(X, Y);
+    const rhoMax = 2 * Math.tan((85 / 2) * D2R);
+    if (rho > rhoMax) {
+      const k = rhoMax / rho;
+      tx = cv.width / 2 + (px - cv.width / 2) * k;
+      ty = cv.height / 2 + (py - cv.height / 2) * k;
+    }
+  }
+  S.cAlt = anchor.alt; S.cAz = anchor.az; // anchor at screen centre first
+  let best = null; // best centre seen, so an oscillation never leaves a worse one
+  for (let i = 0; i < 12; i++) {
+    const p = project(anchor.alt, anchor.az);
+    if (!p) break;
+    const ex = tx - p.x, ey = ty - p.y; // how far the anchor still has to move on screen
+    const res = Math.hypot(ex, ey);
+    if (!best || res < best.res) best = { res, cAlt: S.cAlt, cAz: S.cAz };
+    if (res < 0.5) break;
+    const h = 0.5; // degrees, for the finite-difference Jacobian
+    const saveAz = S.cAz, saveAlt = S.cAlt;
+    S.cAz = norm360(saveAz + h);
+    const pAz = project(anchor.alt, anchor.az);
+    S.cAz = saveAz;
+    S.cAlt = Math.max(5, Math.min(90, saveAlt + h));
+    const pAlt = project(anchor.alt, anchor.az);
+    S.cAlt = saveAlt;
+    if (!pAz || !pAlt) break;
+    const jAzX = (pAz.x - p.x) / h, jAzY = (pAz.y - p.y) / h;
+    const jAltX = (pAlt.x - p.x) / h, jAltY = (pAlt.y - p.y) / h;
+    const det = jAzX * jAltY - jAzY * jAltX;
+    if (Math.abs(det) < 1e-9) break;
+    let dAz = (ex * jAltY - ey * jAltX) / det;
+    let dAlt = (jAzX * ey - jAzY * ex) / det;
+    const m = Math.max(Math.abs(dAz), Math.abs(dAlt));
+    if (m > 20) { dAz *= 20 / m; dAlt *= 20 / m; } // damp very large steps
+    S.cAz = norm360(S.cAz + dAz);
+    S.cAlt = Math.max(5, Math.min(90, S.cAlt + dAlt));
+  }
+  if (best) { S.cAlt = best.cAlt; S.cAz = best.cAz; }
+}
+function handleDoubleTap(p) {
+  const anchor = unproject(p.x, p.y);
+  if (!anchor) return;
+  S.cAlt = Math.max(5, Math.min(90, anchor.alt));
+  S.cAz = norm360(anchor.az);
+  S.fov = Math.max(20, Math.min(150, S.fov * 0.7)); // anchor is centred now, so zoom keeps it there
+  requestDraw();
+  handleTap(p); // show what is there, now centred
+}
 cv.addEventListener("pointerdown", e => {
   e.preventDefault();
   try { cv.setPointerCapture(e.pointerId); } catch (err) { /* already released */ }
@@ -432,9 +533,7 @@ cv.addEventListener("pointerdown", e => {
     const pts = [...pointers.values()];
     pinchStart = {
       d: Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y),
-      fov: S.fov,
-      midX: (pts[0].x + pts[1].x) / 2, midY: (pts[0].y + pts[1].y) / 2,
-      cAlt: S.cAlt, cAz: S.cAz
+      fov: S.fov
     };
     dragStart = null; // two fingers: pinch / two-finger drag only
   }
@@ -447,10 +546,13 @@ cv.addEventListener("pointermove", e => {
     const pts = [...pointers.values()];
     const d = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
     const midX = (pts[0].x + pts[1].x) / 2, midY = (pts[0].y + pts[1].y) / 2;
-    if (pinchStart.d > 20 && d > 20) S.fov = Math.max(20, Math.min(150, pinchStart.fov * pinchStart.d / d));
-    const g = degPerPx(); // two-finger drag moves the sky with the midpoint
-    S.cAz = norm360(pinchStart.cAz - (midX - pinchStart.midX) * g);
-    S.cAlt = Math.max(5, Math.min(90, pinchStart.cAlt + (midY - pinchStart.midY) * g));
+    // Zoom TOWARD the pinch midpoint: the sky under the fingers stays
+    // under the fingers. (The old code only changed fov, so the zoom
+    // always pivoted on the screen centre.) A moving midpoint also pans,
+    // because zoomAtPoint re-anchors on the live midpoint each move.
+    let newFov = S.fov;
+    if (pinchStart.d > 20 && d > 20) newFov = pinchStart.fov * pinchStart.d / d;
+    zoomAtPoint(midX, midY, newFov);
     requestDraw();
     return;
   }
@@ -468,7 +570,19 @@ function endPointer(e) {
     const wasTap = pointers.size === 1 && dragStart && movedCss < 10;
     const tapPos = pointers.get(e.pointerId);
     pointers.delete(e.pointerId);
-    if (wasTap) handleTap(tapPos);
+    if (wasTap) {
+      // Second quick tap on the same spot = double-tap: centre on that
+      // spot and zoom in there, instead of just showing its info.
+      const now = Date.now();
+      const tx = tapPos.x / cssScale(), ty = tapPos.y / cssScale();
+      if (lastTap && now - lastTap.t < 350 && Math.hypot(tx - lastTap.x, ty - lastTap.y) < 20) {
+        lastTap = null;
+        handleDoubleTap(tapPos);
+      } else {
+        lastTap = { t: now, x: tx, y: ty };
+        handleTap(tapPos);
+      }
+    }
   }
   if (pointers.size < 2) pinchStart = null;
   if (pointers.size === 0) { dragStart = null; }
@@ -483,7 +597,7 @@ cv.addEventListener("pointerup", endPointer);
 cv.addEventListener("pointercancel", endPointer);
 cv.addEventListener("lostpointercapture", endPointer);
 cv.addEventListener("contextmenu", e => e.preventDefault());
-cv.addEventListener("wheel", e => { e.preventDefault(); S.fov = Math.max(20, Math.min(150, S.fov * (e.deltaY > 0 ? 1.12 : 0.89))); requestDraw(); }, { passive: false });
+cv.addEventListener("wheel", e => { e.preventDefault(); const p = pos(e); zoomAtPoint(p.x, p.y, S.fov * (e.deltaY > 0 ? 1.12 : 0.89)); requestDraw(); }, { passive: false });
 
 // ---------- On-screen pan & zoom buttons (alternative to dragging) ----------
 function panBy(dAz, dAlt) {
